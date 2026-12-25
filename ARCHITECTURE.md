@@ -33,7 +33,7 @@ Single-file HTML app for label/tag management.
 ## Data Model
 
 **Firebase RTDB paths:**
-- `/labelkeeper_sync/` — Sync data
+- `/labelkeeper_sync/` — Retired 2026-12 (device sync removed, security finding A9). Closed to all reads and writes.
 - `/labelkeeper_api/sessions/` — Print card sessions
 
 ## API Endpoints
@@ -43,9 +43,6 @@ Single-file HTML app for label/tag management.
 | GET | /health | None | Health check |
 | POST | /sessions | API key | Create print card session |
 | GET | /sessions/:id | None | Get session data |
-| POST | /sync/share | API key | Share sync data |
-| POST | /sync/receive | API key | Receive sync data |
-| POST | /sync/cleanup | API key | Clean up stale sync data |
 
 ## External Integrations
 
