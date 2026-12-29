@@ -34,6 +34,15 @@ Single-file HTML app for label/tag management.
 
 **Firebase RTDB paths:**
 - `/labelkeeper_sync/` — Retired 2026-12 (device sync removed, security finding A9). Closed to all reads and writes.
+- `/labelkeeper/{uid}/` — One account's data: sheets, texts, inventory, histories, jobs, lists, settings. The browser keeps the same data in localStorage.
+
+**How a device and its account are combined** (`CLOUD_MERGE` in `index.html`):
+- Nothing is dropped just because one side lacks it. Deletions are recorded by date in `deletedItems`, which is kept in both places.
+- Sheets, texts and stock counts carry `updatedAt`, set by `noteChanges()` at save time. The newer copy wins.
+- Label spots are combined one by one: `spotTimes` holds when each spot was last used (positive) or freed (negative), and `clearedAt` when the whole sheet was reset or split. The latest change to a spot wins; with no record, used wins. Set a whole sheet with `setSheetSpots()`.
+- Data from another account is only added after a yes, and nothing is sent before the answer (`cloudStore.paused`).
+- Lists are written with a transaction that combines them with what is already in the cloud, so an old open tab can't wipe out newer work.
+- Always save through the `save…()` functions. They date-stamp changes and show a warning when a save fails.
 - `/labelkeeper_api/sessions/` — Print card sessions
 
 ## API Endpoints
