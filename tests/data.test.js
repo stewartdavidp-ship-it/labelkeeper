@@ -121,7 +121,10 @@ test('the newer edit of a label wins, whichever side it is on', async () => {
 
 test('resetting a sheet frees its spots on the other device too', async () => {
   const { cloud, a, b } = await twoDevices({ sheets: { s: sheet('s', upTo(6)) } });
-  await a.evaluate(() => { sheets.s.printed = []; saveSheets(); });
+  // B prints first, on the sheet that A then replaces with a fresh one
+  await b.evaluate(() => markPositionsPrinted('s', [20]));
+  await settle(b);
+  await a.evaluate(() => syncSheetMarkAllAvailable('s'));
   await settle(a);
   await reload(b);
   assert.deepStrictEqual(await used(b, 's'), []);
@@ -250,4 +253,189 @@ test('clearing everything clears the account too', async () => {
   await page.evaluate(() => { clearAllData(); closeConfirmModal(true); });
   await settle(page); await reload(page);
   assert.deepStrictEqual(await names(page), []);
+});
+
+test('freeing a spot on one device keeps prints made on another', async () => {
+  const { cloud, a, b } = await twoDevices({ sheets: { s: sheet('s', [0, 1]) } });
+  await b.evaluate(() => markPositionsPrinted('s', [10, 11, 12]));
+  await settle(b);
+  await a.evaluate(() => toggleCellPrinted('s', 0)); // A never saw B's prints
+  await settle(a); await reload(b);
+  assert.deepStrictEqual(await used(b, 's'), [1, 10, 11, 12]);
+  // and the freed spot can be used again
+  await b.evaluate(() => markPositionsPrinted('s', [0]));
+  await settle(b); await reload(a);
+  assert.deepStrictEqual(await used(a, 's'), [0, 1, 10, 11, 12]);
+  assert.deepStrictEqual(mine(cloud).sheets.s.printed, [0, 1, 10, 11, 12]);
+});
+
+test('undo on one device does not come back from the other', async () => {
+  const { a, b } = await twoDevices({ sheets: { s: sheet('s', []) } });
+  await a.evaluate(() => markPositionsPrinted('s', [0, 1]));
+  await settle(a); await reload(b);
+  await a.evaluate(() => { sheets.s.printed = [1]; saveSheets(); });
+  await settle(a);
+  await b.evaluate(() => markPositionsPrinted('s', [5]));
+  await settle(b); await reload(a);
+  assert.deepStrictEqual(await used(a, 's'), [1, 5]);
+});
+
+test('a print made by an older LabelKeeper on a freed spot counts', async () => {
+  const { cloud, a } = await twoDevices({ sheets: { s: sheet('s', [3]) } });
+  await a.evaluate(() => toggleCellPrinted('s', 3));
+  await settle(a);
+  const old = structuredClone(mine(cloud).sheets);
+  old.s.printed = [3]; // no date, as the older version writes it
+  cloud.write('labelkeeper/u1/sheets', old);
+  await reload(a);
+  assert.deepStrictEqual(await used(a, 's'), [3]);
+});
+
+async function switchToU2(cloud, storage) {
+  const page = await openDevice(cloud, { storage });
+  await page.evaluate(() => localStorage.setItem('lk_cloudUser', 'u1'));
+  return page;
+}
+
+test('one account\'s deletions never touch the next account', async () => {
+  const cloud = new Cloud();
+  cloud.data = { labelkeeper: { u2: { printHistory: [{ id: 'p', timestamp: 5 }], inventory: { 5160: { stock: 40, lowThreshold: 1, updatedAt: 10 } }, texts: [text('x')] } } };
+  const page = await switchToU2(cloud, { [STOCK]: { 5160: { stock: 1, lowThreshold: 1 } } });
+  await page.evaluate(() => {
+    confirmClearHistory(); closeConfirmModal(true);
+    delete inventory['5160']; saveInventory();
+  });
+  await signIn(page, 'u2'); // nothing left here, so nothing to ask
+  assert.strictEqual(cloud.data.labelkeeper.u2.inventory['5160'].stock, 40);
+  assert.strictEqual(cloud.data.labelkeeper.u2.printHistory.length, 1);
+  assert.strictEqual(await page.evaluate(() => inventory['5160'].stock), 40);
+});
+
+test('stock and lists left by another account are asked about too, and never replace a count', async () => {
+  const cloud = new Cloud();
+  cloud.data = { labelkeeper: { u2: { inventory: { 5160: { stock: 40, lowThreshold: 1, updatedAt: 10 } } } } };
+  const page = await switchToU2(cloud, { [STOCK]: { 5160: { stock: 1, lowThreshold: 1, updatedAt: 99 } } });
+  await page.evaluate(() => { window.__signIn('u2'); });
+  await page.waitForSelector('#confirmModal.visible');
+  await page.evaluate(() => closeConfirmModal(true));
+  await settle(page);
+  assert.strictEqual(cloud.data.labelkeeper.u2.inventory['5160'].stock, 40);
+});
+
+test('nothing reaches a new account while it is still loading, or if loading fails', async () => {
+  const cloud = new Cloud();
+  cloud.data = { labelkeeper: { u2: { texts: [text('theirs')] } } };
+  cloud.readDelay = 400;
+  const page = await switchToU2(cloud, { [TEXTS]: [text('u1 label')] });
+  await page.evaluate(() => { window.__signIn('u2'); saveSavedTexts(); saveSheets(); });
+  await page.waitForSelector('#confirmModal.visible');
+  await page.evaluate(() => closeConfirmModal(false));
+  await page.waitForTimeout(900);
+  assert.deepStrictEqual(cloud.writes, []);
+  cloud.readDelay = 0; cloud.failing = true;
+  await signIn(page, 'u2');
+  cloud.failing = false;
+  await page.evaluate(() => saveSavedTexts());
+  await settle(page);
+  assert.deepStrictEqual(cloud.writes, []);
+  assert.match(await warning(page), /not in your account/);
+});
+
+test('a stock type added again by an older LabelKeeper stays', async () => {
+  const cloud = account({ inventory: { 5167: { stock: 2, lowThreshold: 1 } }, texts: [text('x')] });
+  const page = await openDevice(cloud, { user: 'u1' });
+  await settle(page);
+  await page.evaluate(() => { delete inventory['5167']; saveInventory(); });
+  await settle(page);
+  assert.strictEqual(mine(cloud).inventory, undefined);
+  cloud.write('labelkeeper/u1/inventory', { 5167: { stock: 25, lowThreshold: 1 } });
+  for (let i = 0; i < 3; i++) await reload(page);
+  assert.strictEqual(await page.evaluate(() => inventory['5167'].stock), 25);
+  assert.strictEqual(mine(cloud).inventory['5167'].stock, 25);
+});
+
+test('a label put back by an older LabelKeeper in this browser stays', async () => {
+  const cloud = account({ texts: [text('keep'), text('back')] });
+  const page = await openDevice(cloud, { user: 'u1' });
+  await settle(page);
+  await page.evaluate(() => deleteSavedText('back'));
+  await settle(page);
+  await page.evaluate(([key, item]) => {
+    localStorage.setItem(key, JSON.stringify([...JSON.parse(localStorage.getItem(key)), item]));
+  }, [TEXTS, text('back')]);
+  await reload(page);
+  assert.deepStrictEqual(await names(page), ['back', 'keep']);
+  assert.strictEqual(mine(cloud).texts.length, 2);
+});
+
+test('print history restored from a backup stays after a clear', async () => {
+  const cloud = account({ printHistory: [{ id: 'p', timestamp: 5 }], texts: [text('x')] });
+  const page = await openDevice(cloud, { user: 'u1' });
+  await settle(page);
+  await page.evaluate(() => {
+    const backup = JSON.parse(JSON.stringify({ printHistory }));
+    confirmClearHistory(); closeConfirmModal(true);
+    performImport(backup);
+  });
+  await settle(page); await reload(page);
+  assert.strictEqual(await page.evaluate(() => printHistory.length), 1);
+  assert.strictEqual(mine(cloud).printHistory.length, 1);
+});
+
+test('Delete Everything beats saves still on their way', async () => {
+  const cloud = account({ texts: [text('t')], jobHistory: [{ id: 'j', completedAt: 1 }], savedLists: [{ id: 'l' }] });
+  const page = await openDevice(cloud, { user: 'u1' });
+  await settle(page);
+  cloud.readDelay = 200;
+  await page.evaluate(() => {
+    savedTexts[0].name = 'one'; saveSavedTexts();
+    savedTexts[0].name = 'two'; saveSavedTexts();
+    clearAllData(); closeConfirmModal(true);
+  });
+  await page.waitForTimeout(900);
+  assert.strictEqual(await warning(page), null);
+  assert.strictEqual((cloud.data.labelkeeper.u1 || {}).texts, undefined);
+  await page.evaluate(() => { saveJobHistory(); saveSavedLists(); });
+  await page.waitForTimeout(900);
+  assert.strictEqual((cloud.data.labelkeeper.u1 || {}).jobHistory, undefined);
+  assert.strictEqual((cloud.data.labelkeeper.u1 || {}).savedLists, undefined);
+});
+
+test('blank rows in a job keep the other rows in place', async () => {
+  const job = { id: 'job', name: 'J', templateId: 't', labelType: '5160', list: [{ n: 'a' }, { n: 'b' }, {}, { n: 'd' }, {}], sheetIds: ['s'], printedRowIndices: [0], createdAt: 1 };
+  const { cloud, a, b } = await twoDevices({ sheets: { s: sheet('s', [0]) } });
+  await a.evaluate(job => { activeJob = job; saveActiveJob(); }, job);
+  await settle(a); await reload(b);
+  assert.deepStrictEqual(await b.evaluate(() => activeJob.list), job.list);
+  assert.ok(mine(cloud).activeJob);
+});
+
+test('data Firebase refuses still saves here, and the next save goes through', async () => {
+  const cloud = account({ texts: [text('t')] });
+  const page = await openDevice(cloud, { user: 'u1' });
+  await settle(page);
+  await page.evaluate(() => {
+    const real = lkDb.ref;
+    lkDb.ref = where => ({ ...real(where), transaction() { throw new Error('contains an invalid key'); } });
+    createSavedText('kept', [{ text: 'a', align: 'left', fontSize: 11 }]);
+    lkDb.ref = real;
+  });
+  assert.match(await warning(page), /not in your account/);
+  await page.evaluate(() => createSavedText('next', [{ text: 'b', align: 'left', fontSize: 11 }]));
+  await settle(page);
+  assert.deepStrictEqual(mine(cloud).texts.map(t => t.name), ['t', 'kept', 'next']);
+});
+
+test('the account warning goes away once a failed first upload succeeds', async () => {
+  const cloud = new Cloud();
+  const page = await openDevice(cloud, { storage: { [TEXTS]: [text('local')] } });
+  await page.evaluate(() => {
+    const real = lkDb.ref; let first = true;
+    lkDb.ref = where => ({ ...real(where), set: v => first ? (first = false, Promise.reject(new Error('offline'))) : real(where).set(v) });
+  });
+  await signIn(page);
+  assert.match(await warning(page), /not in your account/);
+  await signIn(page);
+  assert.strictEqual(await warning(page), null);
+  assert.strictEqual(mine(cloud).texts[0].name, 'local');
 });

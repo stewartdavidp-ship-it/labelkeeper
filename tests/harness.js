@@ -17,7 +17,7 @@ function asStored(value) {
 }
 
 class Cloud {
-  constructor() { this.data = {}; this.writes = []; this.failing = false; }
+  constructor() { this.data = {}; this.writes = []; this.failing = false; this.readDelay = 0; }
   read(where) {
     const value = where.split('/').reduce((node, key) => (node || {})[key], this.data);
     return value === undefined ? null : structuredClone(value);
@@ -55,17 +55,29 @@ function fakeFirebase() {
   window.__signIn = async uid => { for (const fn of listeners) await fn({ uid, email: uid + '@example.com' }); };
   const ref = where => ({
     once: async () => { const v = await window.__cloud('read', where); return { val: () => v }; },
-    set: value => window.__cloud('write', where, checked(value)),
+    set(value) {
+      // writing a parent cancels transactions below it, as the real one does
+      running.forEach(t => { if (t.where.startsWith(where + '/')) t.cancelled = true; });
+      return window.__cloud('write', where, checked(value));
+    },
     async transaction(update) {
-      update(null); // the real one first runs with nothing cached
-      for (;;) {
-        const current = await window.__cloud('read', where);
-        const next = update(current === null ? null : structuredClone(current));
-        if (next === undefined) return { committed: false };
-        if (await window.__cloud('swap', where, current, checked(next))) return { committed: true };
+      const me = { where, cancelled: false };
+      running.add(me);
+      try {
+        update(null); // the real one first runs with nothing cached
+        for (;;) {
+          const current = await window.__cloud('read', where);
+          if (me.cancelled) throw new Error('set');
+          const next = update(current === null ? null : structuredClone(current));
+          if (next === undefined) return { committed: false };
+          if (await window.__cloud('swap', where, current, checked(next))) return { committed: true };
+        }
+      } finally {
+        running.delete(me);
       }
     }
   });
+  const running = new Set();
   const authFn = () => auth;
   authFn.GoogleAuthProvider = function () {};
   window.firebase = { initializeApp: () => ({ auth: authFn, database: () => ({ ref }) }), auth: authFn, database: () => ({ ref }) };
@@ -78,6 +90,7 @@ async function openDevice(cloud, { user, storage } = {}) {
   const context = await browser.newContext({ colorScheme: 'dark' });
   await context.exposeFunction('__cloud', async (action, ...args) => {
     if (cloud.failing) throw new Error('PERMISSION_DENIED');
+    if (action === 'read' && cloud.readDelay) await new Promise(r => setTimeout(r, cloud.readDelay));
     return cloud[action](...args);
   });
   await context.route(URL + '**', route => route.fulfill({ contentType: 'text/html', body: HTML }));

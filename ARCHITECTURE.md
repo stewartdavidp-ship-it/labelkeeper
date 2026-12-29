@@ -39,7 +39,8 @@ Single-file HTML app for label/tag management.
 **How a device and its account are combined** (`CLOUD_MERGE` in `index.html`):
 - Nothing is dropped just because one side lacks it. Deletions are recorded by date in `deletedItems`, which is kept in both places.
 - Sheets, texts and stock counts carry `updatedAt`, set by `noteChanges()` at save time. The newer copy wins.
-- A label spot used on either side stays used, unless the sheet was reset, undone or split later (`clearedAt`).
+- Label spots are combined one by one: `spotTimes` holds when each spot was last used (positive) or freed (negative), and `clearedAt` when the whole sheet was reset or split. The latest change to a spot wins; with no record, used wins. Set a whole sheet with `setSheetSpots()`.
+- Data from another account is only added after a yes, and nothing is sent before the answer (`cloudStore.paused`).
 - Lists are written with a transaction that combines them with what is already in the cloud, so an old open tab can't wipe out newer work.
 - Always save through the `save…()` functions. They date-stamp changes and show a warning when a save fails.
 - `/labelkeeper_api/sessions/` — Print card sessions

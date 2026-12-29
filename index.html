@@ -9598,6 +9598,16 @@ const cloudStore = {
   },
 
   save(childKey, data) {
+    try {
+      this._save(childKey, data);
+    } catch (e) {
+      // Firebase throws at once on data it can't store. The copy on this device is still saved.
+      this._writing[childKey] = false;
+      noteCloudSave(childKey, e);
+    }
+  },
+
+  _save(childKey, data) {
     const ref = this._ref(childKey);
     if (!ref) return;
     // Special handling for settings — strip device-local fields
@@ -9628,7 +9638,8 @@ const cloudStore = {
     }
     this._writing[childKey] = true;
     const done = err => {
-      noteCloudSave(childKey, err);
+      // "set" means a write to the whole account (upload or clear) replaced this one
+      noteCloudSave(childKey, err && err.message === 'set' ? null : err);
       this._writing[childKey] = false;
       const next = this._waiting[childKey];
       delete this._waiting[childKey];
@@ -9649,6 +9660,7 @@ const cloudStore = {
   },
 
   async clear() {
+    this._waiting = {}; // saves from before the clear must not bring the data back
     if (!lkCurrentUser) return;
     await lkDb.ref('labelkeeper/' + lkCurrentUser.uid).set(null);
   }
@@ -9684,6 +9696,21 @@ function sameData(a, b) {
   return JSON.stringify(plain(a)) === JSON.stringify(plain(b));
 }
 
+// Stock types share their ids with every account and device. One with no date was put there by an
+// older LabelKeeper, which doesn't know it was deleted elsewhere, so keep it and date it.
+function dateStock(items) {
+  return Object.fromEntries(Object.entries(items || {}).map(([type, item]) =>
+    [type, item && !item.updatedAt ? { ...item, updatedAt: (deletedItems.inventory[type] || 0) + 1 } : item]));
+}
+
+// Something this browser deleted is back in its storage, so it was put back there, for example
+// from a backup in an older LabelKeeper. Date it, so the old deletion no longer applies.
+function keepPutBackItems(kind) {
+  for (const [id, item] of Object.entries(trackedItems(kind))) {
+    if (item && deletedItems[kind][id] && wasDeleted(kind, id, item)) item.updatedAt = Date.now();
+  }
+}
+
 function wasDeleted(kind, id, item) {
   const deletedAt = deletedItems[kind][id] || 0;
   return deletedAt > 0 && deletedAt >= (item.updatedAt || 0);
@@ -9704,20 +9731,51 @@ function pickNewer(mine, theirs) {
   return (mine.updatedAt || 0) > (theirs.updatedAt || 0) ? mine : theirs;
 }
 
-// A spot used on either device is used up. The exception is a sheet whose spots were freed
-// (undo, reset, split) after the other copy last changed: then the freed copy is right.
-function mergeSheetCopies(mine, theirs) {
-  const newer = pickNewer(mine, theirs);
-  const freed = (mine.clearedAt || 0) > (theirs.clearedAt || 0) ? mine : theirs;
-  const other = freed === mine ? theirs : mine;
-  if ((freed.clearedAt || 0) > (other.clearedAt || 0) && (other.updatedAt || 0) <= freed.clearedAt) {
-    return { ...newer, printed: asList(freed.printed), clearedAt: freed.clearedAt };
+// Used spots are combined one by one, because each device may know about prints the other
+// doesn't. spotTimes holds when a spot last changed: positive = used, negative = freed.
+// clearedAt is when the whole sheet was set again (reset, split), which outdates older changes.
+// For a spot with no record on either side, used wins: a wasted label beats a double print.
+function spotState(sheet, printed, i) {
+  const used = printed.has(i);
+  const stamp = (sheet.spotTimes || {})[i] || 0;
+  let time = Math.abs(stamp), says = stamp > 0;
+  if ((sheet.clearedAt || 0) > time) {
+    time = sheet.clearedAt;
+    says = false;
   }
-  const spots = getSpec(newer.labelType) ? getPoolSize(newer) : Infinity; // a split may have made the group smaller
-  const printed = [...new Set([...asList(mine.printed), ...asList(theirs.printed)])].filter(i => i < spots).sort((a, b) => a - b);
-  const merged = { ...newer, printed };
-  if (freed.clearedAt) merged.clearedAt = freed.clearedAt;
+  // An older LabelKeeper changes spots without dating them, so its change came after the date
+  if (time > 0 && says !== used) time++;
+  return { used, time };
+}
+
+function mergeSheetCopies(mine, theirs) {
+  const merged = { ...pickNewer(mine, theirs) };
+  const minePrinted = new Set(asList(mine.printed)), theirPrinted = new Set(asList(theirs.printed));
+  const clearedAt = Math.max(mine.clearedAt || 0, theirs.clearedAt || 0);
+  const total = getSpec(merged.labelType) ? getPoolSize(merged) : Infinity; // a split makes a group smaller
+  const spots = new Set([...minePrinted, ...theirPrinted,
+    ...Object.keys(mine.spotTimes || {}).map(Number), ...Object.keys(theirs.spotTimes || {}).map(Number)]);
+  const printed = [], spotTimes = {};
+  for (const i of [...spots].filter(i => i < total).sort((a, b) => a - b)) {
+    const a = spotState(mine, minePrinted, i), b = spotState(theirs, theirPrinted, i);
+    const time = Math.max(a.time, b.time);
+    const used = (a.time === time && a.used) || (b.time === time && b.used);
+    if (used) printed.push(i);
+    if (used ? time > 0 : time > clearedAt) spotTimes[i] = used ? time : -time;
+  }
+  merged.printed = printed;
+  delete merged.spotTimes;
+  delete merged.clearedAt;
+  if (Object.keys(spotTimes).length > 0) merged.spotTimes = spotTimes;
+  if (clearedAt > 0) merged.clearedAt = clearedAt;
   return merged;
+}
+
+// Say exactly which spots are used on a sheet, whatever was recorded before
+function setSheetSpots(sh, printed) {
+  sh.printed = printed;
+  sh.clearedAt = Date.now();
+  delete sh.spotTimes;
 }
 
 function mergeTexts(local, cloud) {
@@ -9740,11 +9798,11 @@ function mergeRecords(local, cloud, keyOf) {
 const CLOUD_MERGE = {
   sheets: (local, cloud) => mergeById('sheets', local || {}, cloud || {}, mergeSheetCopies),
   texts: mergeTexts,
-  inventory: (local, cloud) => mergeById('inventory', local || {}, cloud || {}, pickNewer),
+  inventory: (local, cloud) => mergeById('inventory', dateStock(local), dateStock(cloud), pickNewer),
   inventoryHistory: (local, cloud) => mergeRecords(local, cloud, e => e.ts + '|' + e.type + '|' + e.action + '|' + e.delta)
     .sort((a, b) => a.ts - b.ts).slice(-500),
   printHistory: (local, cloud) => mergeRecords(local, cloud, e => e.id || JSON.stringify(e))
-    .filter(e => (e.timestamp || 0) > (deletedItems.printHistoryClearedAt || 0))
+    .filter(e => Math.max(e.timestamp || 0, e.restoredAt || 0) > (deletedItems.printHistoryClearedAt || 0))
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).slice(0, 100),
   jobHistory: (local, cloud) => mergeRecords(local, cloud, e => e.id || JSON.stringify(e))
     .sort((a, b) => (b.completedAt || b.cancelledAt || 0) - (a.completedAt || a.cancelledAt || 0)).slice(0, 50),
@@ -9776,6 +9834,15 @@ function rememberSaved(kind) {
   lastSaved[kind] = new Map(Object.entries(trackedItems(kind)).map(([id, item]) => [id, JSON.stringify(item)]));
 }
 
+function dateSpotChanges(sheet, old, now) {
+  if (sheet.clearedAt !== old.clearedAt) return; // setSheetSpots() covers every spot
+  const before = new Set(asList(old.printed)), after = new Set(asList(sheet.printed));
+  const changed = [...new Set([...before, ...after])].filter(i => before.has(i) !== after.has(i));
+  if (changed.length === 0) return;
+  sheet.spotTimes = { ...(sheet.spotTimes || {}) };
+  changed.forEach(i => { sheet.spotTimes[i] = after.has(i) ? now : -now; });
+}
+
 // Call just before saving: date-stamps what changed and records what was deleted
 function noteChanges(kind) {
   const before = lastSaved[kind] || new Map();
@@ -9786,10 +9853,7 @@ function noteChanges(kind) {
     const old = before.get(id);
     if (old === JSON.stringify(item)) continue;
     item.updatedAt = now;
-    if (kind === 'sheets' && old) {
-      const used = new Set(item.printed || []);
-      if (asList(JSON.parse(old).printed).some(i => !used.has(i))) item.clearedAt = now;
-    }
+    if (kind === 'sheets' && old) dateSpotChanges(item, JSON.parse(old), now);
   }
   for (const id of before.keys()) {
     if (!items[id]) {
@@ -9844,6 +9908,8 @@ function lkSignOut() {
 lkAuth.onAuthStateChanged(async (user) => {
   lkCurrentUser = user;
   lkCloudSyncEnabled = !!user;
+  cloudStore.paused = !!user && isOtherAccount(user); // loadFromCloud() asks, then sends
+  unsavedCloud.clear();
   updateAuthUI();
 
   if (user) {
@@ -9854,6 +9920,7 @@ lkAuth.onAuthStateChanged(async (user) => {
       showToast('Synced from cloud', 'success');
     } catch (e) {
       console.warn('[Auth] Cloud load failed, using local data:', e.message);
+      if (cloudStore.paused) noteCloudSave('all', e);
     }
   } else {
     console.log('[Auth] Signed out');
@@ -9876,20 +9943,28 @@ lkAuth.onAuthStateChanged(async (user) => {
   }
 });
 
+function isOtherAccount(user) {
+  const lastUser = localStorage.getItem(CLOUD_USER_KEY);
+  return !!lastUser && lastUser !== user.uid;
+}
+
+function hasLocalData() {
+  return !!activeJob || [Object.keys(sheets), savedTexts, Object.keys(inventory), inventoryHistory, printHistory,
+    jobHistory, customTokens, window.savedLists || []].some(list => list.length > 0);
+}
+
 async function loadFromCloud() {
   const cloudData = await cloudStore.loadAll();
   const user = lkCurrentUser;
   if (!user) return;
 
   // Data left here by a different account is only added to this one if the person says so.
-  // Nothing is sent while the question is open.
-  const lastUser = localStorage.getItem(CLOUD_USER_KEY);
-  if (lastUser && lastUser !== user.uid && (Object.keys(sheets).length > 0 || savedTexts.length > 0)) {
-    cloudStore.paused = true;
+  // Until they answer, cloudStore stays paused, so nothing is sent.
+  const fromOtherAccount = isOtherAccount(user);
+  if (fromOtherAccount && hasLocalData()) {
     const add = await new Promise(resolve => showConfirm(
       'This browser has labels from a different account. Add them to this account too?\n\nCancel signs you out and changes nothing.',
       'Labels From Another Account', 'Add them', false, resolve));
-    cloudStore.paused = false;
     if (lkCurrentUser !== user) return;
     if (!add) {
       lkCurrentUser = null;
@@ -9897,6 +9972,17 @@ async function loadFromCloud() {
       return;
     }
   }
+  if (fromOtherAccount) {
+    // What was deleted from the other account says nothing about this one
+    deletedItems = mergeDeletedItems({}, {});
+    saveLocal(DELETED_ITEMS_KEY, JSON.stringify(deletedItems));
+    if (cloudData) {
+      // This account's own stock counts and open job win
+      inventory = { ...inventory, ...(cloudData.inventory || {}) };
+      if (cloudData.activeJob) activeJob = null;
+    }
+  }
+  cloudStore.paused = false;
   saveLocal(CLOUD_USER_KEY, user.uid);
 
   if (!cloudData) {
@@ -9940,6 +10026,7 @@ async function loadFromCloud() {
     if (!sameData(data, cloudData[childKey])) cloudStore.save(childKey, data);
   }
   saveLocal(ACTIVE_KEY, activeSheetId || '');
+  noteCloudSave('all', null);
   if (cloudData.settings) {
     // Merge cloud settings but preserve device-local fields
     const localOnly = {};
@@ -9979,10 +10066,13 @@ function mergeActiveJob(mine, theirs) {
   return normalizeJob({ ...theirs, printedRowIndices: [...new Set([...asList(mine.printedRowIndices), ...asList(theirs.printedRowIndices)])] });
 }
 
-// Firebase drops empty lists, so put them back
+// Firebase drops empty lists and blank rows, so put them back. Rows are looked up by number.
 function normalizeJob(job) {
   if (!job) return null;
-  return { ...job, list: asList(job.list), sheetIds: asList(job.sheetIds), printedRowIndices: asList(job.printedRowIndices) };
+  const rows = job.list || [];
+  const count = job.rowCount || Math.max(0, ...Object.keys(rows).map(i => Number(i) + 1));
+  const list = Array.from({ length: count }, (_, i) => rows[i] || {});
+  return { ...job, list, sheetIds: asList(job.sheetIds), printedRowIndices: asList(job.printedRowIndices) };
 }
 
 async function uploadAllToCloud() {
@@ -13957,6 +14047,7 @@ function loadSheets() {
   }
   
   normalizeSheets();
+  keepPutBackItems('sheets');
   rememberSaved('sheets');
   
   // Set active sheet if none
@@ -13981,6 +14072,7 @@ function loadSavedTexts() {
     const s = localStorage.getItem(TEXTS_KEY);
     if (s) savedTexts = JSON.parse(s);
   } catch(e) {}
+  keepPutBackItems('texts');
   rememberSaved('texts');
 }
 
@@ -13996,6 +14088,7 @@ function loadInventory() {
     const s = localStorage.getItem(INVENTORY_KEY);
     if (s) inventory = JSON.parse(s);
   } catch(e) {}
+  keepPutBackItems('inventory');
   rememberSaved('inventory');
 }
 
@@ -14128,6 +14221,7 @@ function loadActiveJob() {
 
 function saveActiveJob() {
   if (activeJob) {
+    activeJob.rowCount = activeJob.list.length;
     saveLocal(ACTIVE_JOB_KEY, JSON.stringify(activeJob));
   } else {
     localStorage.removeItem(ACTIVE_JOB_KEY);
@@ -14528,7 +14622,8 @@ function importAllData(json) {
     
     // Import print history
     if (data.printHistory) {
-      printHistory = data.printHistory;
+      // restoredAt makes them newer than any "Clear history"
+      printHistory = data.printHistory.map(entry => ({ ...entry, restoredAt: Date.now() }));
       savePrintHistory();
     }
     
@@ -20871,7 +20966,7 @@ function resetSheet(sheetId) {
     (confirmed) => {
       if (!confirmed) return;
       
-      sh.printed = [];
+      setSheetSpots(sh, []);
       
       // Reset all text quantities to 0
       if (sh.texts) {
@@ -20976,7 +21071,7 @@ function syncSheetMarkAllAvailable(sheetId) {
   if (!sh) return;
   
   const total = getPoolSize(sh);
-  sh.printed = [];
+  setSheetSpots(sh, []);
   saveSheets();
   closeGenericModal('syncSheetModal');
   renderSheetsTab(getDataStats());
@@ -21006,7 +21101,7 @@ async function syncSheetSetUsedCount(sheetId) {
   }
   
   // Mark first N positions as used (row-by-row order)
-  sh.printed = Array.from({ length: count }, (_, i) => i);
+  setSheetSpots(sh, Array.from({ length: count }, (_, i) => i));
   saveSheets();
   closeGenericModal('syncSheetModal');
   renderSheetsTab(getDataStats());
@@ -21014,6 +21109,27 @@ async function syncSheetSetUsedCount(sheetId) {
 }
 
 // ========== SPLIT REMAINING LABELS (ported from v1.2) ==========
+
+// The physical sheets of a group that still have open spots, with their used spots numbered from 0
+function openPagesOf(sh) {
+  const lps = getLabelsPerSheet(sh.labelType);
+  const printed = new Set(sh.printed || []);
+  const pages = [];
+  for (let page = 0; page < (sh.sheetCount || 1); page++) {
+    const localPrinted = [];
+    for (let i = 0; i < lps; i++) if (printed.has(page * lps + i)) localPrinted.push(i);
+    if (localPrinted.length < lps) pages.push({ physicalSheet: page, localPrinted });
+  }
+  return pages;
+}
+
+// After the open sheets move elsewhere, every sheet left in the group is full
+function keepOnlyFullPages(sh, count) {
+  sh.sheetCount = count;
+  setSheetSpots(sh, Array.from({ length: count * getLabelsPerSheet(sh.labelType) }, (_, i) => i));
+  // Undo works by spot number, and the split just renumbered them
+  if (lastPrintJob && lastPrintJob.sheetId === sh.id) lastPrintJob = null;
+}
 
 // Show the split remaining labels dialog
 function showSplitDialog(sheetId) {
@@ -21081,7 +21197,6 @@ function executeSplit() {
   const spec = LABEL_TYPES[sh.labelType];
   const lps = spec.cols * spec.rows;
   const count = sh.sheetCount || 1;
-  const printed = new Set(sh.printed || []);
   
   const name = document.getElementById('splitName').value.trim();
   if (!name) {
@@ -21092,22 +21207,7 @@ function executeSplit() {
   const splitMode = document.querySelector('input[name="splitMode"]:checked').value;
   const textMode = document.querySelector('input[name="splitTexts"]:checked').value;
   
-  // Identify physical sheets with open positions
-  const sheetsWithOpen = [];
-  for (let p = 0; p < count; p++) {
-    const localPrinted = [];
-    let hasOpen = false;
-    for (let i = p * lps; i < (p + 1) * lps; i++) {
-      if (printed.has(i)) {
-        localPrinted.push(i % lps); // remap to local index
-      } else {
-        hasOpen = true;
-      }
-    }
-    if (hasOpen) {
-      sheetsWithOpen.push({ physicalSheet: p, localPrinted });
-    }
-  }
+  const sheetsWithOpen = openPagesOf(sh);
   
   if (sheetsWithOpen.length === 0) {
     closeSimpleModal('splitModal');
@@ -21169,12 +21269,8 @@ function executeSplit() {
     activeSheetId = newIds.length > 0 ? newIds[0] : Object.keys(sheets)[0] || null;
   } else if (fullyConsumed > 0 && fullyConsumed < count) {
     // Keep only the consumed physical sheets in the original
-    sh.sheetCount = fullyConsumed;
-    // Every sheet that stays is full, wherever it was in the group
-    sh.printed = Array.from({ length: fullyConsumed * lps }, (_, i) => i);
+    keepOnlyFullPages(sh, fullyConsumed);
   }
-  // Undo works by spot number, and the split just renumbered them
-  if (lastPrintJob && lastPrintJob.sheetId === sheetId) lastPrintJob = null;
   
   saveSheets();
   closeSimpleModal('splitModal');
@@ -23521,45 +23617,22 @@ function wf1DoLinkContent() {
 // Split remaining labels into new sheet (silent version for checkbox flow)
 function wf1DoSplitRemaining() {
   const result = wf1PrintResult;
-  if (!result) return;
-  
-  const sh = sheets[result.sheetId];
+  const sh = result && sheets[result.sheetId];
   if (!sh) return;
   
-  const spec = LABEL_TYPES[wf1LabelType];
-  const lps = spec.cols * spec.rows;
+  const pages = openPagesOf(sh);
   const remaining = getRemainingCount(sh);
+  if (pages.length === 0 || remaining >= getPoolSize(sh)) return;
   
-  if (remaining <= 0 || remaining >= lps) return;
+  const lps = getLabelsPerSheet(sh.labelType);
+  const existingCount = Object.values(sheets).filter(s => s.labelType === sh.labelType).length;
+  const newSheetName = getSpec(sh.labelType).desc + ' #' + (existingCount + 1) + ' (split)';
+  const newSheetId = createSheet(newSheetName, sh.labelType, pages.length);
+  sheets[newSheetId].printed = pages.flatMap((page, n) => page.localPrinted.map(i => n * lps + i));
   
-  // Find unused positions
-  const printedSet = new Set(sh.printed || []);
-  const unusedPositions = [];
-  for (let i = 0; i < lps; i++) {
-    if (!printedSet.has(i)) unusedPositions.push(i);
-  }
-  
-  // Create new sheet with these positions pre-marked as "available"
-  // Actually, we mark the USED positions as printed, so new sheet starts fresh
-  // and original sheet gets all unused marked as printed (sheet is "done")
-  
-  // Mark all remaining positions as printed on original sheet
-  sh.printed = Array.from({ length: lps }, (_, i) => i);
-  saveSheets();
-  
-  // Create new sheet  
-  const existingCount = Object.values(sheets).filter(s => s.labelType === wf1LabelType).length;
-  const newSheetName = spec.desc + ' #' + (existingCount + 1) + ' (split)';
-  const newSheetId = createSheet(newSheetName, wf1LabelType, 1);
-  
-  // Mark positions that were already used on the original as printed on new sheet
-  // (inverse of what we want available)
-  const newSheet = sheets[newSheetId];
-  const usedOnOriginal = [];
-  for (let i = 0; i < lps; i++) {
-    if (!unusedPositions.includes(i)) usedOnOriginal.push(i);
-  }
-  newSheet.printed = usedOnOriginal;
+  // The original keeps its full sheets, or is marked as finished if it had none
+  const count = sh.sheetCount || 1;
+  keepOnlyFullPages(sh, count - pages.length || count);
   saveSheets();
   
   showToast('Split ' + remaining + ' labels into "' + newSheetName + '"', 'success');
@@ -29160,8 +29233,6 @@ async function printJobAll() {
         showToast('Printed ' + totalLabels + ' labels', 'success');
       }
     }
-
-    document.body.removeChild(iframe);
   }, 500);
 }
 
@@ -29830,7 +29901,7 @@ function performImport(data) {
       const existingIds = new Set(printHistory.map(p => p.id));
       for (const entry of data.printHistory) {
         if (!existingIds.has(entry.id)) {
-          printHistory.push(entry);
+          printHistory.push({ ...entry, restoredAt: Date.now() }); // newer than any "Clear history"
         }
       }
       // Sort by timestamp descending
@@ -29903,6 +29974,10 @@ function clearAllData() {
         inventoryHistory = [];
         printHistory = [];
         customTokens = [];
+        window.savedLists = [];
+        localStorage.removeItem('lk_savedLists');
+        activeJob = null;
+        jobHistory = [];
         deletedItems = mergeDeletedItems({}, {});
         ['sheets', 'texts', 'inventory'].forEach(rememberSaved);
         if (typeof clearLearningData === 'function') clearLearningData();  // Phase 4

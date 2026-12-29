@@ -250,3 +250,30 @@ test('a CSV job keeps the QR code of its template', async () => {
   const out = await printed(page);
   assert.deepStrictEqual([out.labels, out.qrCodes, out.imagesReady], [2, 2, true]);
 });
+
+test('splitting right after printing on a group keeps the used spots', async () => {
+  const page = await open({ sheets: { pool: sheet('pool', upTo(32), 2) } });
+  await printCopies(page, { qty: 3, pick: 'pool' });
+  await printed(page);
+  const out = await page.evaluate(() => {
+    wf1ConfirmPrint(true);
+    document.getElementById('wf1PostSplitSheet').checked = true;
+    wf1ProcessPostPrintOptions();
+    return Object.values(sheets).map(s => [s.sheetCount, s.printed.length, getRemainingCount(s)]);
+  });
+  assert.deepStrictEqual(out, [[1, 30, 0], [1, 5, 25]]);
+});
+
+test('answering "did it print?" on a CSV job finishes cleanly', async () => {
+  const page = await open({ texts: [{ id: 't1', name: 'T', type: 'template', text: 'left,11,default:{name}' }] });
+  await page.evaluate(() => {
+    sheets = { j: { id: 'j', name: 'Job #1', labelType: '5160', sheetCount: 1, printed: [], texts: {}, jobId: 'job', jobSheetIndex: 0, jobRowStart: 0, jobRowEnd: 2 } };
+    activeJob = { id: 'job', templateId: 't1', name: 'Job', list: [{ name: 'Al' }, { name: 'Bo' }], labelType: '5160', sheetIds: ['j'], printedRowIndices: [] };
+    printJobAll();
+  });
+  await page.waitForTimeout(700);
+  await page.evaluate(() => closeConfirmModal(true));
+  await page.waitForTimeout(100);
+  assert.deepStrictEqual(page.errors, []);
+  assert.deepStrictEqual(await usedSpots(page), [[0, 1]]);
+});
