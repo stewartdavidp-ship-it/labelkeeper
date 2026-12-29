@@ -35,3 +35,7 @@ _(none active)_
 ## OPENs — Unresolved. Flag if you encounter these during build.
 
 - Multi-user data model: how does `labelkeeper/{uid}/` work with shared templates?
+
+## Tests
+
+`npm install && npm test` runs the print and data tests in a real browser with a pretend printer and a pretend cloud. They never touch the real database. Set `TEST_BROWSER` to use a Chrome you already have. Run them before changing printing, saving or sign-in.
