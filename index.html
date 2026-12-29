@@ -9802,7 +9802,7 @@ const CLOUD_MERGE = {
   inventoryHistory: (local, cloud) => mergeRecords(local, cloud, e => e.ts + '|' + e.type + '|' + e.action + '|' + e.delta)
     .sort((a, b) => a.ts - b.ts).slice(-500),
   printHistory: (local, cloud) => mergeRecords(local, cloud, e => e.id || JSON.stringify(e))
-    .filter(e => Math.max(e.timestamp || 0, e.restoredAt || 0) > (deletedItems.printHistoryClearedAt || 0))
+    .filter(e => (e.timestamp || 0) > (deletedItems.printHistoryClearedAt || 0) || (e.restoredAt || 0) >= (deletedItems.printHistoryClearedAt || Infinity))
     .sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).slice(0, 100),
   jobHistory: (local, cloud) => mergeRecords(local, cloud, e => e.id || JSON.stringify(e))
     .sort((a, b) => (b.completedAt || b.cancelledAt || 0) - (a.completedAt || a.cancelledAt || 0)).slice(0, 50),
