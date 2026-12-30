@@ -277,3 +277,145 @@ test('answering "did it print?" on a CSV job finishes cleanly', async () => {
   assert.deepStrictEqual(page.errors, []);
   assert.deepStrictEqual(await usedSpots(page), [[0, 1]]);
 });
+
+// ---- Borders ----
+
+const RED = { top: true, bottom: true, left: true, right: true, color: '#dc2626' };
+const bordered = [{ id: 't1', name: 'Return', text: 'left,11,default:Jane', border: RED }];
+const list = [{ id: 't1', name: 'T', type: 'template', text: 'left,11,default:{name}', border: RED }];
+const borders = async page => {
+  await page.waitForFunction(() => window.__prints.length > 0, null, { timeout: 5000 });
+  return page.evaluate(() => {
+    const doc = new DOMParser().parseFromString(window.__prints[0].html, 'text/html');
+    return [doc.querySelectorAll('.print-label').length,
+      [...doc.querySelectorAll('.print-border')].filter(b => b.style.borderTopColor === 'rgb(220, 38, 38)' && b.style.borderLeftColor === 'rgb(220, 38, 38)').length];
+  });
+};
+
+for (const [name, state, print, count] of [
+  ['one label', { texts: bordered, stock: 5 }, page => printCopies(page, { qty: 3, savedId: 't1' }), 3],
+  ['copies on several sheets', { texts: bordered, stock: 5 }, page => printCopies(page, { qty: 35, savedId: 't1' }), 35],
+  ['a mailing list', { texts: list, stock: 5 }, page => printList(page, { count: 4, templateId: 't1' }), 4],
+  ['a long mailing list', { texts: list, stock: 5 }, page => printList(page, { count: 35, templateId: 't1' }), 35],
+  ['printing again', { texts: bordered, sheets: { a: sheet('a', []) } }, page => reprint(page, 4, 'a'), 4],
+  ['a sheet with content on it', { texts: bordered, sheets: { a: { ...sheet('a', []), texts: { t1: { qty: 5, placement: 'next' } } } } }, page => page.evaluate(() => printFromSheet('a')), 5],
+  ['a CSV job', { texts: list }, page => page.evaluate(() => {
+    sheets = { j: { id: 'j', name: 'Job #1', labelType: '5160', sheetCount: 1, printed: [], texts: {}, jobId: 'job', jobSheetIndex: 0, jobRowStart: 0, jobRowEnd: 2 } };
+    activeJob = { id: 'job', templateId: 't1', name: 'Job', list: [{ name: 'Al' }, { name: 'Bo' }], labelType: '5160', sheetIds: ['j'], printedRowIndices: [] };
+    printJobAll();
+  }), 2]
+]) {
+  test('borders print on ' + name, async () => {
+    const page = await open(state);
+    await print(page);
+    assert.deepStrictEqual(await borders(page), [count, count]);
+  });
+}
+
+test('only the chosen sides print, and no border means no border', async () => {
+  const page = await open();
+  const out = await page.evaluate(() => {
+    const sides = border => {
+      const doc = new DOMParser().parseFromString(buildSheetPrintHtml({ labelType: '5160' }, [{ idx: 0, lines: [{ text: 'Jane' }], border }]), 'text/html');
+      return [...doc.querySelectorAll('.print-border')].map(b => ['Top', 'Right', 'Bottom', 'Left'].filter(s => b.style['border' + s + 'Style'] === 'solid'));
+    };
+    const off = { top: false, bottom: false, left: false, right: false, color: '#000000' };
+    return [sides({ ...off, top: true, right: true }), sides(off), sides(null)];
+  });
+  assert.deepStrictEqual(out, [[['Top', 'Right']], [], []]);
+});
+
+for (const run of ['buildSheetPrintHtml', 'buildCombinedPrintHtml']) test('on every label size, a border stays on its own label and off the text: ' + run, async () => {
+  const page = await open();
+  const problems = await page.evaluate(({ RED, run }) => {
+    const small = QRCode.toDataURL('x', { size: 60, margin: 4 });
+    QRCode.toDataURL = () => small; // full-size QR images are slow to draw, and the layout doesn't depend on them
+    const pic = { data: 'data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2240%22 height=%2240%22/>', size: 'M', widthPct: 20 };
+    const looks = {
+      plain: {}, picture: { graphics: { left: pic, right: null } }, both: { graphics: { left: pic, right: null }, barcode: { enabled: true, type: 'qr', position: 'right', data: 'https://example.com' } }
+    };
+    for (const position of ['left', 'right', 'only']) looks['qr ' + position] = { barcode: { enabled: true, type: 'qr', position, data: 'https://example.com' } };
+    const draw = html => {
+      const frame = document.createElement('iframe');
+      frame.style.cssText = 'width:816px;height:1056px';
+      document.body.appendChild(frame);
+      frame.contentDocument.write(html); frame.contentDocument.close();
+      const doc = frame.contentDocument;
+      const at = sel => [...doc.querySelectorAll(sel)].map(e => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; });
+      const qr = doc.querySelector('.print-qr'), line = doc.querySelector('.print-border');
+      const out = { crossed: !!(qr && line && !(line.compareDocumentPosition(qr) & 4)), text: at('.print-line'), pictures: at('.print-graphic img'), inside: JSON.stringify(at('.print-line, .print-line *, img')), labels: at('.print-label'), borders: at('.print-border') };
+      frame.remove();
+      return out;
+    };
+    const bad = [];
+    for (const labelType of Object.keys(LABEL_TYPES)) for (const [name, look] of Object.entries(looks)) {
+      const build = window[run];
+      const spec = LABEL_TYPES[labelType];
+      const item = { idx: spec.cols * spec.rows - 1, lines: [{ text: 'Jane Example', fontSize: 11 }, { text: 'Second line', fontSize: 11 }], alignV: 'center', ...look };
+      const sh = { id: 's', name: 'S', labelType, printed: [], sheetCount: 1 };
+      const [without, withBorder] = [null, RED].map(border => draw(build(sh, [{ ...item, border }], 's')));
+      const where = [build.name, labelType, name].join(' ');
+      if (build === buildSheetPrintHtml && without.inside !== withBorder.inside) bad.push(where + ': contents moved');
+      const [edge] = withBorder.borders;
+      const touches = r => r[0] < edge[0] + 2 || r[1] < edge[1] + 2;
+      if (edge && spec.category !== 'round' && spec.category !== 'tent' && [...withBorder.text, ...withBorder.pictures].some(touches)) bad.push(where + ': border touches the contents');
+      if (!withBorder.borders.length) bad.push(where + ': no border');
+      const [l] = withBorder.labels;
+      if (withBorder.crossed) bad.push(where + ': border drawn over the QR code');
+      for (const b of withBorder.borders) if (b[0] < l[0] || b[1] < l[1] || b[2] > l[2] || b[3] > l[3]) bad.push(where + ': border outside its label');
+    }
+    return bad;
+  }, { RED, run });
+  assert.deepStrictEqual(problems, []);
+});
+
+const lastPrint = page => page.evaluate(() => {
+  const doc = new DOMParser().parseFromString(window.__prints.at(-1).html, 'text/html');
+  return [doc.querySelector('.print-label').textContent, doc.querySelectorAll('.print-label').length, doc.querySelectorAll('.print-border').length];
+});
+const reprintLast = page => page.evaluate(async () => {
+  const n = window.__prints.length;
+  wf2Start();
+  wf2SelectItem('hist_' + printHistory[0].id, 'history');
+  wf2ToStep2(); wf2ToStep3(); wf2SelectSheet('a'); wf2ToStep4();
+  const red = document.getElementById('wf2PreviewContent').innerHTML.includes('#dc2626');
+  wf2ExecutePrint();
+  while (window.__prints.length === n) await new Promise(r => setTimeout(r, 20));
+  wf2ConfirmPrint(true);
+  return red;
+});
+
+test('printing again keeps the border of a style, more than once', async () => {
+  const page = await open({ sheets: { a: sheet('a', []) } });
+  await page.evaluate(({ RED }) => {
+    wf1Start();
+    wf1LabelType = '5160'; wf1JobType = 'individual'; wf1Quantity = 2;
+    wf1ToStep4(); wf1ToStep5(); wf1SelectSheet('a'); wf1ToStep6();
+    wf1PopulateEditorFromLines([{ text: 'Jane', align: 'left', fontSize: 11 }]);
+    wf1FeSnapshot = { lines: ['Jane', '', '', ''].map(text => ({ text, align: 'left', fontSize: 11 })), graphics: { left: null, right: null }, border: RED };
+    wf1ToStep7(); wf1ExecutePrint(); wf1ConfirmPrint(true);
+  }, { RED });
+  assert.deepStrictEqual(await borders(page), [2, 2]);
+  for (let i = 0; i < 2; i++) {
+    assert.strictEqual(await reprintLast(page), true);
+    assert.deepStrictEqual(await lastPrint(page), ['Jane', 2, 2]);
+  }
+  await page.evaluate(() => wf1DoLinkContent());
+  assert.deepStrictEqual(await page.evaluate(() => savedTexts.at(-1).border), RED);
+  assert.deepStrictEqual(page.errors, []);
+});
+
+test('printing again uses the text that was printed, as the preview shows', async () => {
+  const page = await open({ texts: bordered, sheets: { a: sheet('a', []) } });
+  await printCopies(page, { qty: 1, pick: 'a', savedId: 't1' }); // prints "Jane Example" over saved "Jane"
+  await page.waitForFunction(() => window.__prints.length > 0);
+  await page.evaluate(() => wf1ConfirmPrint(true));
+  await reprintLast(page);
+  assert.deepStrictEqual(await lastPrint(page), ['Jane Example', 1, 1]);
+});
+
+test('the list preview mentions the border', async () => {
+  const page = await open({ texts: [{ ...list[0], barcode: QR }], stock: 5 });
+  await printList(page, { count: 2, templateId: 't1' });
+  assert.match(await page.textContent('#wf1PreviewContent'), /template's QR code and border\./);
+});
