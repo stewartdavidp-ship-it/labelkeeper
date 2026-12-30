@@ -325,9 +325,11 @@ test('only the chosen sides print, and no border means no border', async () => {
   assert.deepStrictEqual(out, [[['Top', 'Right']], [], []]);
 });
 
-test('on every label size, a border stays on its own label and off the text', async () => {
+for (const run of ['buildSheetPrintHtml', 'buildCombinedPrintHtml']) test('on every label size, a border stays on its own label and off the text: ' + run, async () => {
   const page = await open();
-  const problems = await page.evaluate(({ RED }) => {
+  const problems = await page.evaluate(({ RED, run }) => {
+    const small = QRCode.toDataURL('x', { size: 60, margin: 4 });
+    QRCode.toDataURL = () => small; // full-size QR images are slow to draw, and the layout doesn't depend on them
     const pic = { data: 'data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 width=%2240%22 height=%2240%22/>', size: 'M', widthPct: 20 };
     const looks = {
       plain: {}, picture: { graphics: { left: pic, right: null } }, both: { graphics: { left: pic, right: null }, barcode: { enabled: true, type: 'qr', position: 'right', data: 'https://example.com' } }
@@ -340,12 +342,14 @@ test('on every label size, a border stays on its own label and off the text', as
       frame.contentDocument.write(html); frame.contentDocument.close();
       const doc = frame.contentDocument;
       const at = sel => [...doc.querySelectorAll(sel)].map(e => { const r = e.getBoundingClientRect(); return [r.left, r.top, r.right, r.bottom]; });
-      const out = { text: at('.print-line'), pictures: at('.print-graphic img'), inside: JSON.stringify(at('.print-line, .print-line *, img')), labels: at('.print-label'), borders: at('.print-border') };
+      const qr = doc.querySelector('.print-qr'), line = doc.querySelector('.print-border');
+      const out = { crossed: !!(qr && line && !(line.compareDocumentPosition(qr) & 4)), text: at('.print-line'), pictures: at('.print-graphic img'), inside: JSON.stringify(at('.print-line, .print-line *, img')), labels: at('.print-label'), borders: at('.print-border') };
       frame.remove();
       return out;
     };
     const bad = [];
-    for (const labelType of Object.keys(LABEL_TYPES)) for (const [name, look] of Object.entries(looks)) for (const build of [buildSheetPrintHtml, buildCombinedPrintHtml]) {
+    for (const labelType of Object.keys(LABEL_TYPES)) for (const [name, look] of Object.entries(looks)) {
+      const build = window[run];
       const spec = LABEL_TYPES[labelType];
       const item = { idx: spec.cols * spec.rows - 1, lines: [{ text: 'Jane Example', fontSize: 11 }, { text: 'Second line', fontSize: 11 }], alignV: 'center', ...look };
       const sh = { id: 's', name: 'S', labelType, printed: [], sheetCount: 1 };
@@ -357,9 +361,61 @@ test('on every label size, a border stays on its own label and off the text', as
       if (edge && spec.category !== 'round' && spec.category !== 'tent' && [...withBorder.text, ...withBorder.pictures].some(touches)) bad.push(where + ': border touches the contents');
       if (!withBorder.borders.length) bad.push(where + ': no border');
       const [l] = withBorder.labels;
+      if (withBorder.crossed) bad.push(where + ': border drawn over the QR code');
       for (const b of withBorder.borders) if (b[0] < l[0] || b[1] < l[1] || b[2] > l[2] || b[3] > l[3]) bad.push(where + ': border outside its label');
     }
     return bad;
-  }, { RED });
+  }, { RED, run });
   assert.deepStrictEqual(problems, []);
+});
+
+const lastPrint = page => page.evaluate(() => {
+  const doc = new DOMParser().parseFromString(window.__prints.at(-1).html, 'text/html');
+  return [doc.querySelector('.print-label').textContent, doc.querySelectorAll('.print-label').length, doc.querySelectorAll('.print-border').length];
+});
+const reprintLast = page => page.evaluate(async () => {
+  const n = window.__prints.length;
+  wf2Start();
+  wf2SelectItem('hist_' + printHistory[0].id, 'history');
+  wf2ToStep2(); wf2ToStep3(); wf2SelectSheet('a'); wf2ToStep4();
+  const red = document.getElementById('wf2PreviewContent').innerHTML.includes('#dc2626');
+  wf2ExecutePrint();
+  while (window.__prints.length === n) await new Promise(r => setTimeout(r, 20));
+  wf2ConfirmPrint(true);
+  return red;
+});
+
+test('printing again keeps the border of a style, more than once', async () => {
+  const page = await open({ sheets: { a: sheet('a', []) } });
+  await page.evaluate(({ RED }) => {
+    wf1Start();
+    wf1LabelType = '5160'; wf1JobType = 'individual'; wf1Quantity = 2;
+    wf1ToStep4(); wf1ToStep5(); wf1SelectSheet('a'); wf1ToStep6();
+    wf1PopulateEditorFromLines([{ text: 'Jane', align: 'left', fontSize: 11 }]);
+    wf1FeSnapshot = { lines: ['Jane', '', '', ''].map(text => ({ text, align: 'left', fontSize: 11 })), graphics: { left: null, right: null }, border: RED };
+    wf1ToStep7(); wf1ExecutePrint(); wf1ConfirmPrint(true);
+  }, { RED });
+  assert.deepStrictEqual(await borders(page), [2, 2]);
+  for (let i = 0; i < 2; i++) {
+    assert.strictEqual(await reprintLast(page), true);
+    assert.deepStrictEqual(await lastPrint(page), ['Jane', 2, 2]);
+  }
+  await page.evaluate(() => wf1DoLinkContent());
+  assert.deepStrictEqual(await page.evaluate(() => savedTexts.at(-1).border), RED);
+  assert.deepStrictEqual(page.errors, []);
+});
+
+test('printing again uses the text that was printed, as the preview shows', async () => {
+  const page = await open({ texts: bordered, sheets: { a: sheet('a', []) } });
+  await printCopies(page, { qty: 1, pick: 'a', savedId: 't1' }); // prints "Jane Example" over saved "Jane"
+  await page.waitForFunction(() => window.__prints.length > 0);
+  await page.evaluate(() => wf1ConfirmPrint(true));
+  await reprintLast(page);
+  assert.deepStrictEqual(await lastPrint(page), ['Jane Example', 1, 1]);
+});
+
+test('the list preview mentions the border', async () => {
+  const page = await open({ texts: [{ ...list[0], barcode: QR }], stock: 5 });
+  await printList(page, { count: 2, templateId: 't1' });
+  assert.match(await page.textContent('#wf1PreviewContent'), /template's QR code and border\./);
 });
