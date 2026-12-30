@@ -317,3 +317,101 @@ test('a saved label keeps its border, QR code and styles on the way to the full 
   assert.match(html, /font-weight:\s*bold/);
   assert.deepStrictEqual(page.errors, []);
 });
+
+const PICTURE = name => ({ left: { data: 'data:image/svg+xml;base64,' + btoa('<svg xmlns="http://www.w3.org/2000/svg" id="' + name + '"/>'), size: 'M' }, right: null });
+const saveLabel = (page, name) => page.evaluate(({ name, graphics }) =>
+  createSavedText(name, [{ text: name, align: 'left', fontSize: 11 }], { graphics }), { name, graphics: PICTURE(name) });
+const printOne = async page => {
+  await page.evaluate(() => { wf1ToStep7(); wf1ExecutePrint(); });
+  await page.waitForFunction(() => window.__prints.length > 0);
+  return page.evaluate(() => {
+    const label = new DOMParser().parseFromString(window.__prints[0].html, 'text/html').querySelector('.print-label');
+    return [label.textContent, label.querySelector('img')?.getAttribute('src')];
+  });
+};
+
+test('loading a second saved label brings its own picture', async () => {
+  const page = await open();
+  const [a, b] = [await saveLabel(page, 'A'), await saveLabel(page, 'B')];
+  await openWizardEditor(page);
+  await page.evaluate(id => { wf1LoadSaved(id); wf1UseFullEditor(); closeFullEditorToWizard(); }, a);
+  await page.evaluate(id => { wf1LoadSaved(id); wf1UseFullEditor(); }, b);
+  assert.strictEqual(await page.evaluate(() => feGraphics.left.data), PICTURE('B').left.data);
+  await page.evaluate(() => closeFullEditorToWizard());
+  assert.deepStrictEqual(await printOne(page), ['B', PICTURE('B').left.data]);
+});
+
+test('changes typed over a saved label are what prints', async () => {
+  const page = await open();
+  const id = await saveLabel(page, 'A');
+  await openWizardEditor(page);
+  await page.evaluate(id => wf1LoadSaved(id), id);
+  await page.fill('#wf1Line1', 'Edited');
+  assert.deepStrictEqual(await printOne(page), ['Edited', PICTURE('A').left.data]);
+  assert.deepStrictEqual(await contents(page), [['A']]); // the saved one is untouched
+});
+
+test('a new list job never starts with the last list', async () => {
+  const page = await open(tracked(5));
+  await loadList(page);
+  await page.evaluate(() => wf1Close());
+  await page.click('text=Print Something New');
+  await page.evaluate(() => { wf1SelectType('5160'); wf1ToStep3(); });
+  await page.click('text=Different content on each label');
+  await page.click('#wf1Step3Actions >> text=Next');
+  assert.match(await page.textContent('#wf1FeasibilityContent'), /import a list next/);
+  await page.click('#wf1Step4Actions >> text=Next');
+  await page.click('text=Create new sheet');
+  await page.evaluate(() => wf1ToStep6());
+  assert.match(await page.textContent('#wf1ContentQuestion'), /Import your list/);
+});
+
+test('going back from a list to one design forgets the list', async () => {
+  const mine = { id: 'mine', name: 'Mine', labelType: '5160', sheetCount: 3, printed: [], texts: {} };
+  const page = await open({ ...tracked(5), avery_sheets_v6: { mine } });
+  await page.click('text=Print Something New');
+  await page.evaluate(() => { wf1SelectType('5160'); wf1ToStep3(); });
+  await page.dblclick('text=Different content on each label');
+  await page.click('text=Paste from clipboard');
+  await page.fill('#wf1BatchPasteText', 'name\n' + lines(35).join('\n'));
+  await page.click('text=Process Data');
+  await page.click('#wf1Step3Actions >> text=Next');
+  assert.match(await page.textContent('#wf1FeasibilityContent'), /You need 35 labels/);
+  await page.evaluate(() => { wf1Back(); wf1SelectPlanOption('newPlusExisting'); wf1ToStep3(); wf1SetJobType('individual'); });
+  assert.strictEqual(await page.textContent('#wf1QtyValue'), '1');
+  await page.evaluate(() => { wf1ToStep4(); wf1ToStep5(); wf1SelectSheet('mine'); wf1ToStep6(); });
+  await page.fill('#wf1Line1', 'Jane');
+  await page.evaluate(() => wf1ToStep7());
+  assert.match(await page.textContent('#wf1PreviewContent'), /Printing 1 label on Mine/);
+  assert.deepStrictEqual(page.errors, []);
+});
+
+test('a template for round labels does not turn off pictures for other labels', async () => {
+  const page = await open();
+  await page.evaluate(() => {
+    wf1LabelType = '8293';
+    openFullEditorForTemplate(createSavedText('Round', [{ text: '{name}', align: 'center', fontSize: 11 }], { isTemplate: true }));
+  });
+  assert.strictEqual(await page.inputValue('#fePreviewType'), '8293');
+  await page.click('.full-editor-back');
+  await openEditor(page);
+  assert.strictEqual(await page.inputValue('#fePreviewType'), '5160');
+  assert.match(await page.textContent('#feGraphicLeftContent'), /Add Graphic/);
+});
+
+test('a template stored as plain text is filled in for CSV jobs', async () => {
+  const page = await open();
+  const filled = await page.evaluate(() => deserializeLines(applyTemplate({ text: '{name}\n{city}, {state}\ncenter,14:{title}' },
+    { name: 'Suite: Ana', city: 'Amherst', state: 'NH', title: 'Chef' })).map(l => [l.text, l.fontSize]));
+  assert.deepStrictEqual(filled, [['Suite: Ana', 11], ['Amherst, NH', 11], ['Chef', 14]]);
+});
+
+test('cancelling the full editor ends the trip from the wizard', async () => {
+  const page = await open();
+  const id = await saveLabel(page, 'A');
+  await openWizardEditor(page);
+  await page.evaluate(() => { wf1UseFullEditor(); return closeFullEditor(); });
+  await page.evaluate(id => openFullEditor(id, false), id);
+  await page.click('.fe-actions .fe-btn-primary');
+  assert.strictEqual(await visible(page, 'wf1Wizard'), false);
+});
