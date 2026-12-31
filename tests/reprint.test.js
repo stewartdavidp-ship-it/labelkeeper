@@ -256,10 +256,10 @@ test('a label printed from the Sheets tab can be printed again, even after it is
   const page = await open({ sheets: { a: sheet('a', [], { t1: { qty: 2, placement: 'next' } }) }, texts: [{ id: 't1', name: 'Return', text: 'left,11,default:Jane', barcode: QR }] });
   await page.evaluate(() => { window.showConfirm = (m, t, ok, danger, answer) => answer(true); printFromSheet('a'); });
   const first = await printed(page, 1);
-  assert.deepStrictEqual(first.texts, ['Jane', 'Jane']);
+  assert.deepStrictEqual([first.texts, first.imagesReady], [['Jane', 'Jane'], true]);
   await page.evaluate(() => { savedTexts = []; saveSavedTexts(); sheets.a.texts = {}; saveSheets(); });
   await again(page, 'Return', 'a');
-  assert.deepStrictEqual(await printed(page, 2), { ...first, imagesReady: true });
+  assert.deepStrictEqual(await printed(page, 2), first);
 });
 
 test('asking the assistant to reprint something selects it', async () => {
