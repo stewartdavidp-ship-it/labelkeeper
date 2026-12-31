@@ -419,3 +419,40 @@ test('the list preview mentions the border', async () => {
   await printList(page, { count: 2, templateId: 't1' });
   assert.match(await page.textContent('#wf1PreviewContent'), /template's QR code and border\./);
 });
+
+// Presses the real Print button on the Sheets tab. The picture comes from the web and takes `delay` ms, or never arrives.
+async function printFromSheetsTab(delay) {
+  const page = await open({
+    sheets: { a: { ...sheet('a', []), texts: { t1: { qty: 2, placement: 'next' } } } },
+    texts: [{ id: 't1', name: 'Jam', text: 'left,11,default:Jam', barcode: QR, graphics: { left: { data: 'http://pictures.test/logo.svg', size: 'M' }, right: null } }]
+  });
+  await page.route('http://pictures.test/**', async route => {
+    if (delay === undefined) return; // never answers
+    await new Promise(r => setTimeout(r, delay));
+    await route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><rect width="9" height="9"/></svg>' });
+  });
+  await page.evaluate(() => {
+    switchTab('sheets');
+    selectSheet('a');
+    document.querySelector('.sheet-print-btn').click();
+  });
+  return page;
+}
+
+test('printing from the Sheets tab waits for pictures and QR codes', async () => {
+  const page = await printFromSheetsTab(600);
+  const out = await printed(page);
+  assert.deepStrictEqual([out.labels, out.qrCodes, out.imagesReady], [2, 2, true]);
+  await page.click('#confirmModalOkBtn');
+  await page.waitForTimeout(3200); // past the longest wait: it must not print a second time
+  assert.strictEqual(await page.evaluate(() => window.__prints.length), 1);
+  assert.deepStrictEqual(await usedSpots(page), [[0, 1]]);
+  assert.deepStrictEqual(page.errors, []);
+});
+
+test('printing from the Sheets tab goes ahead without a picture that never loads', async () => {
+  const page = await printFromSheetsTab();
+  const out = await printed(page);
+  assert.deepStrictEqual([out.labels, out.qrCodes, out.imagesReady], [2, 2, false]);
+  assert.deepStrictEqual(page.errors, []);
+});
