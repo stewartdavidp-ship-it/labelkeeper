@@ -84,7 +84,8 @@ function fakeFirebase() {
 }
 
 let browser;
-async function openDevice(cloud, { user, storage } = {}) {
+// fonts: what the font service answers, as CSS; null when it can't be reached
+async function openDevice(cloud, { user, storage, fonts = '' } = {}) {
   // TEST_BROWSER can point at a Chrome or Chromium you already have
   browser = browser || await chromium.launch({ executablePath: process.env.TEST_BROWSER });
   const context = await browser.newContext({ colorScheme: 'dark' });
@@ -95,7 +96,7 @@ async function openDevice(cloud, { user, storage } = {}) {
   });
   await context.route(URL + '**', route => route.fulfill({ contentType: 'text/html', body: HTML }));
   await context.route('**/firebasejs/**', route => route.fulfill({ contentType: 'text/javascript', body: '' }));
-  await context.route('**/fonts.g*/**', route => route.fulfill({ contentType: 'text/css', body: '' }));
+  await context.route('**/fonts.g*/**', route => fonts === null ? route.abort() : route.fulfill({ contentType: 'text/css', headers: { 'cache-control': 'no-store' }, body: fonts }));
   await context.addInitScript(`(${fakeFirebase})()`);
   await context.addInitScript(({ user, storage }) => {
     if (user) window.__startUser = { uid: user, email: user + '@example.com' };
@@ -107,6 +108,7 @@ async function openDevice(cloud, { user, storage } = {}) {
     window.__prints = [];
     window.print = () => window.top.__prints.push({
       html: document.documentElement.outerHTML,
+      fonts: [...document.fonts].filter(f => f.status === 'loaded').map(f => f.family.replace(/["']/g, '')),
       imagesReady: [...document.images].every(img => img.complete && img.naturalWidth > 0)
     });
   }, { user, storage });
